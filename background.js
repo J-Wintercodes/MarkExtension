@@ -23,6 +23,30 @@ async function toggle(tab) {
   setBadge(tab.id, res?.active);
 }
 
+// Markierungen älter als eine Woche aus dem Speicher löschen – für alle Seiten (alle 'hl:'-Schlüssel).
+// Läuft bei Installation/Update, beim Browserstart und jedes Mal, wenn der Service Worker aufwacht.
+const MAX_AGE = 7 * 24 * 60 * 60 * 1000;
+
+async function cleanupOld() {
+  const all = await chrome.storage.local.get(null);
+  const cutoff = Date.now() - MAX_AGE;
+  const keep = {};
+  const drop = [];
+  for (const [key, list] of Object.entries(all)) {
+    if (!key.startsWith('hl:') || !Array.isArray(list)) continue;
+    const fresh = list.filter((hl) => !(hl.created < cutoff));
+    if (fresh.length === list.length) continue;
+    if (fresh.length) keep[key] = fresh;
+    else drop.push(key);
+  }
+  if (Object.keys(keep).length) await chrome.storage.local.set(keep);
+  if (drop.length) await chrome.storage.local.remove(drop);
+}
+
+chrome.runtime.onInstalled.addListener(cleanupOld);
+chrome.runtime.onStartup.addListener(cleanupOld);
+cleanupOld();
+
 chrome.action.setBadgeBackgroundColor({ color: '#f2c200' });
 chrome.action.onClicked.addListener(toggle);
 

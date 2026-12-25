@@ -50,7 +50,13 @@
     erasing: false,
     chatKey: location.pathname,
     highlights: [],
+    // Für Strg+Z: { added: hl, time } oder { removed: [hl, …], time }, das Neueste zuletzt.
+    undo: [],
+    // Wann zuletzt in einem Eingabefeld getippt wurde (für Strg+Z, s. onKeyDown).
+    lastTyped: 0,
   };
+
+  const EDITABLE = 'input, textarea, [contenteditable]:not([contenteditable="false"])';
 
   // ---------- kleine Helfer ----------
 
@@ -84,12 +90,20 @@
 
   // ---------- Speicher ----------
 
+  const MAX_AGE = 7 * 24 * 60 * 60 * 1000; // eine Woche
   const storeKey = (chatKey) => 'hl:' + keyPrefix + chatKey;
 
   async function loadHighlights() {
     const key = storeKey(state.chatKey);
     const res = await chrome.storage.local.get(key);
-    state.highlights = res[key] || [];
+    const all = res[key] || [];
+    // Markierungen älter als eine Woche verfallen (gilt für alle Seiten, siehe auch background.js).
+    const cutoff = Date.now() - MAX_AGE;
+    state.highlights = all.filter((hl) => !(hl.created < cutoff));
+    if (state.highlights.length !== all.length) {
+      if (state.highlights.length) chrome.storage.local.set({ [key]: state.highlights });
+      else chrome.storage.local.remove(key);
+    }
   }
 
   function saveHighlights() {
@@ -126,10 +140,12 @@
   function buildIndex(root) {
     const nodes = [];
     let text = '';
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    // Elemente mitlaufen lassen: ein ausgeschlossenes Element wird samt Inhalt übersprungen
+    // (FILTER_REJECT), statt für jeden Textknoten erneut closest() nach oben zu suchen.
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(n) {
-        const skipped = n.parentElement?.closest(SKIP_SELECTOR);
-        return skipped && root.contains(skipped) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+        if (n.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+        return n.matches(SKIP_SELECTOR) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
       },
     });
     while (walker.nextNode()) {
@@ -218,16 +234,41 @@
   function restoreAll() {
     const missing = state.highlights.filter((hl) => !document.querySelector(`mark.lm-mark[data-lm-id="${hl.id}"]`));
     if (!missing.length) return;
+    // Index erst bauen, wenn eine Nachricht wirklich gebraucht wird (findTarget hört bei der
+    // ersten passenden auf).
     const msgs = getMessages().map((m) => {
-      const index = buildIndex(m.root);
-      return { ...m, index, key: normKey(index.text) };
+      let index = null;
+      let key = null;
+      return {
+        ...m,
+        get index() { return index || (index = buildIndex(m.root)); },
+        set index(v) { index = v; },
+        get key() { return key ?? (key = normKey(this.index.text)); },
+      };
     });
+    // Erst alle Ziele suchen (Markieren ändert den Text nicht, nur die Knoten), dann je Nachricht
+    // von hinten nach vorn wrappen: splitText verschiebt so keine Index-Einträge davor, und der
+    // Index muss nur bei überlappenden Markierungen neu gebaut werden statt nach jeder.
+    const byMsg = new Map();
     for (const hl of missing) {
       const target = findTarget(msgs, hl);
       if (!target) continue; // Nachricht noch nicht geladen (ältere Nachrichten kommen erst beim Hochscrollen)
-      const { msg, pos } = target;
-      wrapRange(msg.index, pos, pos + hl.text.length, hl);
-      msg.index = buildIndex(msg.root);
+      if (!byMsg.has(target.msg)) byMsg.set(target.msg, []);
+      byMsg.get(target.msg).push({ hl, pos: target.pos });
+    }
+    for (const [msg, list] of byMsg) {
+      const sorted = [...list].sort((a, b) => b.pos - a.pos);
+      const overlaps = sorted.some((x, i) => i > 0 && x.pos + x.hl.text.length > sorted[i - 1].pos);
+      if (overlaps) {
+        // Überlappende Markierungen: Reihenfolge bestimmt, welche Farbe oben liegt (die jüngere
+        // innen) – also wie bisher in Speicherreihenfolge und mit frischem Index je Markierung.
+        list.forEach(({ hl, pos }, i) => {
+          if (i > 0) msg.index = buildIndex(msg.root);
+          wrapRange(msg.index, pos, pos + hl.text.length, hl);
+        });
+        continue;
+      }
+      for (const { hl, pos } of sorted) wrapRange(msg.index, pos, pos + hl.text.length, hl);
     }
   }
 
@@ -261,11 +302,29 @@
     };
   }
 
-  function removeHighlights(ids) {
+  function removeHighlights(ids, undoable = true) {
     if (!ids.size) return;
     ids.forEach(unwrap);
+    const removed = state.highlights.filter((x) => ids.has(x.id));
+    if (undoable && removed.length) state.undo.push({ removed, time: Date.now() });
     state.highlights = state.highlights.filter((x) => !ids.has(x.id));
     saveHighlights();
+  }
+
+  function undo() {
+    const step = state.undo.pop();
+    if (!step) {
+      toast('Nichts zum Rückgängigmachen.');
+      return;
+    }
+    if (step.added) {
+      removeHighlights(new Set([step.added.id]), false);
+      return;
+    }
+    state.highlights.push(...step.removed);
+    saveHighlights();
+    restoreAll();
+    updateNav();
   }
 
   // Radierer: jede Markierung, die den Bereich [start, end) auch nur berührt, wird komplett entfernt.
@@ -281,7 +340,7 @@
   }
 
   function onMouseUp(e) {
-    if (!state.active || e.button !== 0 || e.target.closest('.lm-ui')) return;
+    if (!alive() || !state.active || e.button !== 0 || e.target.closest('.lm-ui')) return;
     setTimeout(() => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed || !sel.rangeCount) return;
@@ -308,13 +367,14 @@
       const hl = makeHighlight(index, start, end, msg.role);
       wrapRange(index, start, end, hl);
       state.highlights.push(hl);
+      state.undo.push({ added: hl, time: Date.now() });
       saveHighlights();
     }, 0);
   }
 
   // Mit dem Radierer reicht ein Klick auf eine Markierung.
   function onClick(e) {
-    if (!state.active || !state.erasing) return;
+    if (!alive() || !state.active || !state.erasing) return;
     const mark = e.target.closest('mark.lm-mark');
     if (!mark || !window.getSelection().isCollapsed) return;
     e.preventDefault();
@@ -400,12 +460,27 @@
   }
 
   function onKeyDown(e) {
+    if (!alive()) return;
     // Strg+M schaltet den Textmarker um, auch während man im Eingabefeld tippt.
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
+    // e.code statt e.key, damit es auch bei anderen Tastaturlayouts/Eingabemethoden greift;
+    // gedrückt gehaltene Tasten (e.repeat) würden sonst sofort wieder zurückschalten.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.code === 'KeyM' || e.key.toLowerCase() === 'm')) {
       e.preventDefault();
-      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (e.repeat) return;
       setActive(!state.active);
       toast(state.active ? 'Textmarker an' : 'Textmarker aus');
+      return;
+    }
+    // Strg+Z macht das letzte Markieren/Radieren rückgängig. Im Eingabefeld nur, wenn seitdem
+    // nicht getippt wurde – Claude lässt das Eingabefeld nämlich fast immer fokussiert.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.code === 'KeyZ' || e.key.toLowerCase() === 'z')) {
+      if (!state.active) return;
+      const last = state.undo[state.undo.length - 1];
+      if (e.target.closest?.(EDITABLE) && !(last && last.time > state.lastTyped)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      undo();
       return;
     }
     if (!state.active || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -445,6 +520,7 @@
     // Neuer Chat: die Chat-ID kommt erst nach der ersten Antwort – Markierungen mitnehmen.
     const carried = site.isDraft(oldKey) && !site.isDraft(newKey) ? state.highlights : [];
     state.chatKey = newKey;
+    state.undo = [];
     currentId = null;
     await loadHighlights();
     if (carried.length && !state.highlights.length) {
@@ -456,6 +532,31 @@
     scheduleRestore();
   }
 
+  // ---------- Verwaistes Skript ----------
+
+  // Nach Neuladen/Update der Extension läuft dieses Skript im offenen Tab weiter, kommt aber nicht
+  // mehr an chrome.storage heran. Dann räumt es sich komplett weg, statt halb weiterzumarkieren.
+  let observer;
+  let chatTimer;
+  function onInput(e) {
+    if (e.target.closest?.(EDITABLE)) state.lastTyped = Date.now();
+  }
+
+  function alive() {
+    if (chrome.runtime?.id) return true;
+    window.removeEventListener('pointerup', onMouseUp, true);
+    window.removeEventListener('mouseup', onMouseUp, true);
+    document.removeEventListener('click', onClick, true);
+    window.removeEventListener('keydown', onKeyDown, true);
+    document.removeEventListener('input', onInput, true);
+    observer?.disconnect();
+    clearInterval(chatTimer);
+    clearTimeout(restoreTimer);
+    bar?.remove();
+    document.documentElement.classList.remove('lm-active', 'lm-erasing');
+    return false;
+  }
+
   // ---------- Start ----------
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -465,6 +566,9 @@
   });
 
   (async () => {
+    // Leiste/Toast einer verwaisten Vorgängerversion entfernen.
+    document.querySelectorAll('.lm-bar, .lm-toast').forEach((el) => el.remove());
+
     const { lmActive } = await chrome.storage.local.get('lmActive');
     await loadHighlights();
     setActive(lmActive !== false);
@@ -476,10 +580,12 @@
     window.addEventListener('mouseup', onMouseUp, true);
     document.addEventListener('click', onClick, true);
     window.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('input', onInput, true);
 
-    new MutationObserver(scheduleRestore).observe(document.body, { childList: true, subtree: true, characterData: true });
-    setInterval(() => {
-      if (location.pathname !== state.chatKey) onChatChange();
+    observer = new MutationObserver(() => alive() && scheduleRestore());
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    chatTimer = setInterval(() => {
+      if (alive() && location.pathname !== state.chatKey) onChatChange();
     }, 1000);
   })();
 })();
